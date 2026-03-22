@@ -1,14 +1,6 @@
 #!/usr/bin/env python3
-"""
-MonClub volleyball session auto-booker.
 
-Fill in the CONFIG section below, then run:
-    python3 book_volley.py
-
-For cron (e.g. every Monday at 08:00):
-    0 8 * * 1 /usr/bin/python3 /home/ninou/Documents/Dev/Scripts/ReverseMonClub/book_volley.py
-"""
-
+import os
 import sys
 import time
 import json
@@ -16,35 +8,44 @@ import logging
 import requests
 from datetime import datetime
 
-# ---------------------------------------------------------------------------
-# CONFIG – fill these in after capturing traffic with mitmproxy
-# ---------------------------------------------------------------------------
 
-EMAIL = "your@email.com"
-PASSWORD = "yourpassword"
+def _load_dotenv() -> None:
+    """Load .env file next to this script into os.environ (stdlib only)."""
+    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if not os.path.exists(env_path):
+        return
+    with open(env_path) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            os.environ.setdefault(key.strip(), value.strip())
 
-# The customId of your club (captured from GET /coaches?customId=... or /nearfilters)
-CUSTOM_ID = "FILL_ME"
 
-# Target session: filter by activity name, coach, or weekday+time
-# These are matched case-insensitively against what the API returns.
-# Leave as None to skip that filter.
-TARGET_ACTIVITY = "volleyball"   # e.g. "volleyball", "volley"
-TARGET_WEEKDAY  = None           # e.g. "monday", "tuesday" (None = any)
-TARGET_TIME     = None           # e.g. "19:00" (None = any)
-
-# How long to keep retrying when the slot isn't open yet (seconds)
-RETRY_DURATION  = 300   # 5 minutes
-RETRY_INTERVAL  = 5     # poll every 5 s
-
-# Desktop notification on result (requires `notify-send`)
-NOTIFY = True
+_load_dotenv()
 
 # ---------------------------------------------------------------------------
-# API
+# CONFIG
 # ---------------------------------------------------------------------------
 
-BASE_URL = "https://datis6p17flf3.cloudfront.net"
+EMAIL     = os.environ["EMAIL"]
+PASSWORD  = os.environ["PASSWORD"]
+CUSTOM_ID = os.environ["CUSTOM_ID"]
+
+BASE_URL = os.environ["BASE_URL"]
+
+# Session filter: type="free" targets "Jeu Libre" open sessions.
+# TARGET_WEEKDAY / TARGET_TIME are matched client-side.
+TARGET_TYPE    = os.environ.get("TARGET_TYPE", "free")
+TARGET_WEEKDAY = os.environ.get("TARGET_WEEKDAY", "") or None   # e.g. "saturday"
+TARGET_TIME    = os.environ.get("TARGET_TIME", "") or None      # e.g. "17H00" or "17:00"
+
+RETRY_DURATION = int(os.environ.get("RETRY_DURATION", "300"))
+RETRY_INTERVAL = int(os.environ.get("RETRY_INTERVAL", "5"))
+NOTIFY         = os.environ.get("NOTIFY", "true").lower() not in ("0", "false", "no")
+
+# ---------------------------------------------------------------------------
 
 logging.basicConfig(
     level=logging.INFO,
@@ -68,112 +69,118 @@ class MonClubClient:
     def __init__(self) -> None:
         self.session = requests.Session()
         self.session.headers.update({
-            "Content-Type": "application/json",
-            "Accept":       "application/json",
-            "User-Agent":   "eu.teamr.custom/3.6.0",
+            "Content-Type":    "application/json",
+            "Accept":          "application/json",
+            "Accept-Language": "fr",
+            "User-Agent":      "okhttp/4.12.0",
         })
-        self.token: str | None = None
+        self.token:   str | None = None
         self.user_id: str | None = None
-        self.membership_id: str | None = None
 
     # ------------------------------------------------------------------
-    # Auth
+    # Auth — two-step flow (confirmed from mitmproxy capture)
     # ------------------------------------------------------------------
 
     def authenticate(self) -> None:
-        log.info("Authenticating…")
-        resp = self.session.post(
+        log.info("Step 1 – email probe…")
+        r1 = self.session.post(
             f"{BASE_URL}/users/custom/authenticate/email/v2",
             params={"withCoachAuthentication": "true"},
-            json={"email": EMAIL, "password": PASSWORD},
+            json={"email": EMAIL},
             timeout=15,
         )
-        resp.raise_for_status()
-        data = resp.json()
+        r1.raise_for_status()
 
-        # Exact field names depend on what you capture with mitmproxy –
-        # update these if your capture shows different keys.
-        self.token   = data.get("token") or data.get("accessToken") or data.get("jwt")
-        self.user_id = (
-            data.get("userId")
-            or data.get("id")
-            or data.get("user", {}).get("id")
+        log.info("Step 2 – full authentication…")
+        r2 = self.session.post(
+            f"{BASE_URL}/users/custom/authenticate/v2",
+            json={
+                "credentials": {"email": EMAIL, "password": PASSWORD},
+                "customId": CUSTOM_ID,
+                "deviceInfo": {
+                    "os":      "Android 16",
+                    "model":   "Pixel 7a",
+                    "brand":   "google",
+                    "version": "3.6.0",
+                },
+                "coachAuthentication": False,
+            },
+            timeout=15,
         )
+        r2.raise_for_status()
+        data = r2.json()
+
+        self.token   = data.get("token")
+        self.user_id = data.get("userId") or data.get("user", {}).get("_id")
 
         if not self.token:
-            raise RuntimeError(f"Auth succeeded but no token found in response: {data}")
+            raise RuntimeError(f"Auth succeeded but no token in response: {data}")
 
-        self.session.headers.update({
-            "Authorization": f"Bearer {self.token}",
-            "csrf-token":    self.token,
-        })
+        # Raw JWT, no "Bearer" prefix — confirmed from captured headers
+        self.session.headers.update({"authorization": self.token})
         log.info("Authenticated. userId=%s", self.user_id)
-
-    # ------------------------------------------------------------------
-    # Memberships
-    # ------------------------------------------------------------------
-
-    def fetch_membership(self) -> None:
-        log.info("Fetching membership…")
-        resp = self.session.get(
-            f"{BASE_URL}/users/custom/v2/memberships",
-            params={"showMembershipsWithLimitedSeasons": "true"},
-            timeout=15,
-        )
-        resp.raise_for_status()
-        memberships = resp.json()
-        if isinstance(memberships, dict):
-            memberships = memberships.get("memberships") or memberships.get("data") or []
-
-        if not memberships:
-            raise RuntimeError("No memberships found – check your account.")
-
-        # Pick the first active one (update logic if you have several)
-        first = memberships[0]
-        self.membership_id = first.get("id") or first.get("membershipId")
-        log.info("Using membershipId=%s", self.membership_id)
 
     # ------------------------------------------------------------------
     # Sessions
     # ------------------------------------------------------------------
 
     def list_sessions(self) -> list[dict]:
-        resp = self.session.get(
-            f"{BASE_URL}/sessions",
-            params={"temporality": "future", "customId": CUSTOM_ID},
+        """Return upcoming open sessions filtered by TARGET_TYPE."""
+        resp = self.session.post(
+            f"{BASE_URL}/nearfilters/type",
+            params={"customId": CUSTOM_ID, "userId": self.user_id},
+            json={
+                "filters": {
+                    "type":        TARGET_TYPE,
+                    "price":       None,
+                    "discipline":  None,
+                    "date":        None,
+                    "time":        None,
+                    "level":       None,
+                    "category":    None,
+                    "pinnedSlots": None,
+                    "categoryId":  None,
+                    "group":       None,
+                    "coordinates": None,
+                },
+                "coordinates": None,
+                "customId": CUSTOM_ID,
+            },
             timeout=15,
         )
         resp.raise_for_status()
         data = resp.json()
-        if isinstance(data, dict):
-            data = data.get("sessions") or data.get("data") or []
-        return data
+        return data if isinstance(data, list) else []
 
     def find_target_session(self) -> dict | None:
         sessions = self.list_sessions()
-        log.info("Total future sessions: %d", len(sessions))
+        log.info("'%s' sessions available: %d", TARGET_TYPE, len(sessions))
+        # For debugging: print all sessions before filtering
+        #log.info(json.dumps(sessions, ensure_ascii=False, indent=2))
+        #only want the date and time for each session to avoid logging too much info
+        # try the first one
+        for s in sessions:
+            log.info("- %s at %s", s.get("sessionName"), s.get("date"))
+            
+        input("Press Enter to filter sessions by weekday/time…")
 
         for s in sessions:
-            # Try common field names; adjust after capturing real traffic.
-            activity = (
-                s.get("activityName") or s.get("activity", {}).get("name") or ""
-            ).lower()
-            slot_date = s.get("startDate") or s.get("date") or s.get("slotDate") or ""
-            slot_time = s.get("startTime") or s.get("time") or str(slot_date)
-
-            if TARGET_ACTIVITY and TARGET_ACTIVITY.lower() not in activity:
-                continue
+            date_str = s.get("date", "")   # ISO e.g. "2026-03-28T16:00:00.000Z"
+            time_str = s.get("time", "")   # e.g. "17H00"
 
             if TARGET_WEEKDAY:
                 try:
-                    dt = datetime.fromisoformat(slot_date.replace("Z", "+00:00"))
+                    dt = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
                     if dt.strftime("%A").lower() != TARGET_WEEKDAY.lower():
                         continue
                 except Exception:
                     pass
 
-            if TARGET_TIME and TARGET_TIME not in str(slot_time):
-                continue
+            if TARGET_TIME:
+                # Accept both "hhHmm" and "hh:mm" formats
+                needle = TARGET_TIME.upper().replace(":", "H")
+                if needle not in time_str.upper():
+                    continue
 
             return s
 
@@ -184,23 +191,25 @@ class MonClubClient:
     # ------------------------------------------------------------------
 
     def book_session(self, session: dict) -> dict:
-        slot_id = (
-            session.get("slotId")
-            or session.get("id")
-            or session.get("sessionId")
+        session_id = session.get("_id")
+        log.info(
+            "Booking '%s' (id=%s)…",
+            session.get("sessionName", session_id),
+            session_id,
         )
-        log.info("Booking slotId=%s …", slot_id)
-
-        payload: dict = {
-            "slotId":       slot_id,
-            "membershipId": self.membership_id,
-        }
-        if self.user_id:
-            payload["userId"] = self.user_id
-
+        # wait for user confirmation for testing:
+        input("Press Enter to confirm booking…")
         resp = self.session.post(
-            f"{BASE_URL}/sessions/book/licenseeFromClubV2",
-            json=payload,
+            f"{BASE_URL}/sessions/book/licenseeFromClub",
+            json={
+                "participant": {
+                    "userId":      self.user_id,
+                    "isPresent":   "yes",
+                    "coordinates": None,
+                },
+                "sessionId": session_id,
+                "customId":  CUSTOM_ID,
+            },
             timeout=15,
         )
         resp.raise_for_status()
@@ -212,7 +221,6 @@ class MonClubClient:
 
     def run(self) -> None:
         self.authenticate()
-        self.fetch_membership()
 
         deadline = time.time() + RETRY_DURATION
         attempt  = 0
@@ -229,14 +237,11 @@ class MonClubClient:
                     log.error(msg)
                     notify("MonClub – FAILED", msg)
                     sys.exit(1)
-                log.info("Session not available yet. Retrying in %ds…", RETRY_INTERVAL)
+                log.info("No matching session yet. Retrying in %ds…", RETRY_INTERVAL)
                 time.sleep(RETRY_INTERVAL)
                 continue
 
-            log.info(
-                "Found session: %s",
-                json.dumps(target, ensure_ascii=False, indent=2),
-            )
+            log.info("Found: %s", json.dumps(target, ensure_ascii=False, indent=2))
 
             try:
                 result = self.book_session(target)
@@ -250,9 +255,8 @@ class MonClubClient:
                     body = exc.response.text
                 except Exception:
                     pass
-                # 409 = already booked, session full, or not yet open
                 if exc.response is not None and exc.response.status_code == 409:
-                    log.warning("409 – slot may not be open yet (%s). Retrying…", body)
+                    log.warning("409 – slot not open yet (%s). Retrying…", body)
                     if time.time() >= deadline:
                         notify("MonClub – FAILED", "Booking window expired.")
                         sys.exit(1)
