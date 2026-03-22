@@ -1,0 +1,28 @@
+# APK build pipeline (local only)
+apk/
+setup_proxy.sh
+
+# Build artifacts
+*.apk
+*.idsig
+MonClub_patched*.apk
+
+# Source archives (large)
+xapk/
+
+# Decoded/decompiled dirs (regenerable)
+apk/base_apktool_out/
+apktool_out/
+jadx_out/
+
+# Python
+.venv/
+venv/
+__pycache__/
+
+# Android signing
+*.jks
+
+# IDE/editor
+.idea/
+*.swp
