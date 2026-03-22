@@ -23,6 +23,12 @@ __pycache__/
 # Android signing
 *.jks
 
+# mitmproxy captures / logs
+logs/
+
+# Secrets
+.env
+
 # IDE/editor
 .idea/
 *.swp
